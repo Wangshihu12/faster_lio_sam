@@ -80,6 +80,7 @@ public:
         return pcl::getTransformation(x, y, z, roll, pitch, yaw);
     }
 
+    // 订阅里程计，转换为变换矩阵
     void lidarOdometryHandler(const nav_msgs::Odometry::ConstPtr& odomMsg)
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -96,11 +97,12 @@ public:
         static tf::Transform map_to_odom = tf::Transform(tf::createQuaternionFromRPY(0, 0, 0), tf::Vector3(0, 0, 0));
         tfMap2Odom.sendTransform(tf::StampedTransform(map_to_odom, odomMsg->header.stamp, mapFrame, odometryFrame));
 
+        // 添加 imu 消息到队列
         std::lock_guard<std::mutex> lock(mtx);
-
         imuOdomQueue.push_back(*odomMsg);
 
         // get latest odometry (at current IMU stamp)
+        // 获取最新的里程计信息
         if (lidarOdomTime == -1)
             return;
         while (!imuOdomQueue.empty())
@@ -110,6 +112,8 @@ public:
             else
                 break;
         }
+
+        // 计算队列前端和后端的IMU里程计增量，并更新最后的IMU里程计变换
         Eigen::Affine3f imuOdomAffineFront = odom2affine(imuOdomQueue.front());
         Eigen::Affine3f imuOdomAffineBack = odom2affine(imuOdomQueue.back());
         Eigen::Affine3f imuOdomAffineIncre = imuOdomAffineFront.inverse() * imuOdomAffineBack;
@@ -159,8 +163,10 @@ private:
     ros::Publisher pubImuOdometry;
     ros::Publisher pubImuBias;
 
+    // 系统初始化标志
     bool systemInitialized = false;
 
+    // IMU预积分的噪声模型，用于估计不确定性和优化
     gtsam::noiseModel::Diagonal::shared_ptr priorPoseNoise;
     gtsam::noiseModel::Diagonal::shared_ptr priorVelNoise;
     gtsam::noiseModel::Diagonal::shared_ptr priorBiasNoise;
@@ -169,12 +175,15 @@ private:
     gtsam::Vector noiseModelBetweenBias;
 
 
+    // 用于IMU数据预积分的对象，用于累积IMU测量值并计算状态变化
     gtsam::PreintegratedImuMeasurements *imuIntegratorOpt_;
     gtsam::PreintegratedImuMeasurements *imuIntegratorImu_;
 
+    // 存储IMU测量数据的队列
     std::deque<sensor_msgs::Imu> imuQueOpt;
     std::deque<sensor_msgs::Imu> imuQueImu;
 
+    // 存储先验位姿、速度、状态和IMU偏置
     gtsam::Pose3 prevPose_;
     gtsam::Vector3 prevVel_;
     gtsam::NavState prevState_;
@@ -184,9 +193,11 @@ private:
     gtsam::imuBias::ConstantBias prevBiasOdom;
 
     bool doneFirstOpt = false;
+    // 用于跟踪最后IMU测量和优化步骤的时间戳
     double lastImuT_imu = -1;
     double lastImuT_opt = -1;
 
+    // 优化器和其他图优化变量
     gtsam::ISAM2 optimizer;
     gtsam::NonlinearFactorGraph graphFactors;
     gtsam::Values graphValues;
@@ -196,13 +207,16 @@ private:
 
     int key = 1;
 
+    // 表示IMU和激光雷达之间的坐标变换
     gtsam::Pose3 imu2Lidar = gtsam::Pose3(gtsam::Rot3(1, 0, 0, 0), gtsam::Point3(0.0, 0.0, 0.0));
     gtsam::Pose3 lidar2Imu = gtsam::Pose3(gtsam::Rot3(1, 0, 0, 0), gtsam::Point3(0.0, 0.0, 0.0));
 
+    // 用于发布IMU偏置的消息
     std_msgs::Float64MultiArray imuBiasMsg;
 
 public:
     IMUPreintegration(){
+        // 发布和订阅
         subImu      = nh.subscribe<sensor_msgs::Imu>  (imuTopic, 2000, &IMUPreintegration::imuHandler, this, ros::TransportHints().tcpNoDelay());
         // 来自mapOptmization
         subOdometry = nh.subscribe<nav_msgs::Odometry>("lio_sam/mapping/odometry", 5, &IMUPreintegration::odometryHandler, this, ros::TransportHints().tcpNoDelay());
@@ -211,7 +225,9 @@ public:
         pubImuBias     = nh.advertise<std_msgs::Float64MultiArray>("lio_sam/imu/bias", 1);
 
         // 配置GTSAM的IMU预积分器
+        // p是IMU预积分的参数，包括重力加速度、加速度计和陀螺仪的噪声协方差以及积分协方差，imuGravity是重力加速度的预设值
         boost::shared_ptr<gtsam::PreintegrationParams> p = gtsam::PreintegrationParams::MakeSharedU(imuGravity);
+        // imuAccNoise和imuGyrNoise是加速度计和陀螺仪的噪声水平
         p->accelerometerCovariance  = gtsam::Matrix33::Identity(3,3) * imuAccNoise; // acc white noise in continuous
         p->gyroscopeCovariance      = gtsam::Matrix33::Identity(3,3) * imuGyrNoise; // gyro white noise in continuous
         p->integrationCovariance    = gtsam::Matrix33::Identity(3,3) * pow(1e-4, 2); // error committed in integrating position from velocities
@@ -225,6 +241,7 @@ public:
         correctionNoise2 = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1, 1, 1, 1, 1, 1).finished()); // rad,rad,rad,m, m, m
         noiseModelBetweenBias = (gtsam::Vector(6) << imuAccBiasN, imuAccBiasN, imuAccBiasN, imuGyrBiasN, imuGyrBiasN, imuGyrBiasN).finished();
         
+        // 初始化IMU预积分器
         imuIntegratorImu_ = new gtsam::PreintegratedImuMeasurements(p, prior_imu_bias); // setting up the IMU integration for IMU message thread
         imuIntegratorOpt_ = new gtsam::PreintegratedImuMeasurements(p, prior_imu_bias); // setting up the IMU integration for optimization
     }
@@ -232,7 +249,7 @@ public:
 
     }
 
-    // 配置ISAM2
+    // 配置ISAM2，重置优化器
     void resetOptimization()
     {
         gtsam::ISAM2Params optParameters;
@@ -259,9 +276,11 @@ public:
     {
         std::lock_guard<std::mutex> lock(mtx);
 
+        // 获取里程计的时间作为当前矫正时间
         double currentCorrectionTime = ROS_TIME(odomMsg);
 
         // make sure we have imu data to integrate
+        // 确保 imu 数据不为空
         if (imuQueOpt.empty())
             return;
 
@@ -278,6 +297,7 @@ public:
 
 
         // 0. initialize system
+        // 如果系统尚未初始化，则执行一系列初始化步骤，包括重置优化器、设置起始点因子、初始化速度和偏置，并进行一次优化
         if (systemInitialized == false)
         {
             resetOptimization();
@@ -389,14 +409,17 @@ public:
                 break;
         }
         // add imu factor to graph
+        // 添加IMU因子到因子图
         const gtsam::PreintegratedImuMeasurements& preint_imu = dynamic_cast<const gtsam::PreintegratedImuMeasurements&>(*imuIntegratorOpt_);
         gtsam::ImuFactor imu_factor(X(key - 1), V(key - 1), X(key), V(key), B(key - 1), preint_imu);
         graphFactors.add(imu_factor);
         // add imu bias between factor
+        // 添加 IMU 零偏因子到因子图中
         graphFactors.add(gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>(B(key - 1), B(key), gtsam::imuBias::ConstantBias(),
                          gtsam::noiseModel::Diagonal::Sigmas(sqrt(imuIntegratorOpt_->deltaTij()) * noiseModelBetweenBias)));
         
         // add pose factor
+        // 添加位姿因子
         gtsam::Pose3 curPose = lidarPose.compose(lidar2Imu);
         gtsam::PriorFactor<gtsam::Pose3> pose_factor(X(key), curPose, degenerate ? correctionNoise2 : correctionNoise);
         graphFactors.add(pose_factor);
@@ -407,6 +430,7 @@ public:
         //                                                     poseFrom.between(poseTo), degenerate ? correctionNoise2 : correctionNoise));
         // poseFrom = poseTo;
         // insert predicted values
+        // 插入预测值并优化
         gtsam::NavState propState_ = imuIntegratorOpt_->predict(prevState_, prevBias_);
         graphValues.insert(X(key), propState_.pose());
         graphValues.insert(V(key), propState_.v());
@@ -417,6 +441,7 @@ public:
         graphFactors.resize(0);
         graphValues.clear();
         // Overwrite the beginning of the preintegration for the next step.
+        // 更新状态变量并重置预积分器
         gtsam::Values result = optimizer.calculateEstimate();
         prevPose_  = result.at<gtsam::Pose3>(X(key));
         prevVel_   = result.at<gtsam::Vector3>(V(key));
@@ -434,6 +459,7 @@ public:
 
 
         // 2. after optiization, re-propagate imu odometry preintegration
+        // 优化后，重新传播 imu 里程计预积分
         prevStateOdom = prevState_;
         prevBiasOdom  = prevBias_;
         // first pop imu message older than current correction data
@@ -445,6 +471,7 @@ public:
             imuQueImu.pop_front();
         }
         // repropogate
+        // 重传播
         if (!imuQueImu.empty())
         {
             // reset bias use the newly optimized bias
